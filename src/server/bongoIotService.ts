@@ -14,9 +14,11 @@ interface CachedSession {
 
 const SESSION_TTL_MS = 25 * 60 * 1000;
 const SNAPSHOT_TTL_MS = 8 * 1000;
-const CONCURRENCY = 6;
-const REQUEST_TIMEOUT_MS = 6500;
-const USER_AGENT = 'Mozilla/5.0';
+// Run all 25 feeds concurrently so Vercel 10s serverless timeout is never exceeded
+const CONCURRENCY = 25;
+const REQUEST_TIMEOUT_MS = 4500;
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const sessionCache = new Map<string, CachedSession>();
 let lastSnapshot: LiveTelemetryPayload[] = [];
@@ -28,12 +30,28 @@ function mapBongoStatus(sts: string, speedKmh: number): BusStatus {
   const s = sts.trim().toLowerCase();
   if (s === 'running' || speedKmh > 1) return 'Active';
   if (s === 'stopped' || s === 'idle') return 'Inactive';
-  return 'Unknown'; // InActive / offline / empty
+  return 'Unknown';
 }
 
 function pickField(raw: string, key: string): string {
-  const re = new RegExp(`\\b${key}\\s*:\\s*'([^']*)'`);
+  const re = new RegExp(`\\b${key}\\s*:\\s*['"]([^'"]*)['"]`);
   return raw.match(re)?.[1]?.trim() || '';
+}
+
+function extractCookies(headers: Headers): string {
+  if (typeof headers.getSetCookie === 'function') {
+    const list = headers.getSetCookie();
+    if (list && list.length > 0) {
+      return list.map((c) => c.split(';')[0].trim()).filter(Boolean).join('; ');
+    }
+  }
+  const single = headers.get('set-cookie');
+  if (!single) return '';
+  return single
+    .split(/,(?=\s*[a-zA-Z0-9_-]+=)/)
+    .map((c) => c.split(';')[0].trim())
+    .filter(Boolean)
+    .join('; ');
 }
 
 function parseStatusPayload(
@@ -63,8 +81,8 @@ function parseStatusPayload(
   const since = pickField(raw, 'since');
   const vehicleName = pickField(raw, 'vehicle_name') || session.sVehicleName || spec.plateHint;
 
-  const driverNameRaw = raw.match(/"name"\s*:\s*'([^']*)'/)?.[1]?.trim() || '';
-  const driverPhoneRaw = raw.match(/"mobile_no"\s*:\s*'([^']*)'/)?.[1]?.trim() || '';
+  const driverNameRaw = raw.match(/"name"\s*:\s*['"]([^'"]*)['"]/)?.[1]?.trim() || '';
+  const driverPhoneRaw = raw.match(/"mobile_no"\s*:\s*['"]([^'"]*)['"]/)?.[1]?.trim() || '';
   const cleanedDriverName =
     driverNameRaw && driverNameRaw !== '--'
       ? driverNameRaw.replace(/^Tracking\s+/i, '').trim()
@@ -74,7 +92,8 @@ function parseStatusPayload(
       ? driverPhoneRaw
       : undefined;
 
-  const updatedAtIso = dataInsertedTimeMs > 0 ? new Date(dataInsertedTimeMs).toISOString() : new Date().toISOString();
+  const updatedAtIso =
+    dataInsertedTimeMs > 0 ? new Date(dataInsertedTimeMs).toISOString() : new Date().toISOString();
 
   return {
     id: spec.fleetId,
@@ -113,23 +132,22 @@ async function fetchWithTimeout(url: string, init: RequestInit): Promise<Respons
 async function bootstrapSession(spec: BongoIotFeedSpec): Promise<CachedSession | null> {
   const res = await fetchWithTimeout(spec.url, {
     method: 'GET',
-    headers: { 'User-Agent': USER_AGENT },
+    headers: {
+      'User-Agent': USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
   });
   if (!res.ok) return null;
 
-  const setCookies =
-    typeof res.headers.getSetCookie === 'function'
-      ? res.headers.getSetCookie()
-      : [];
-  const cookies = setCookies.map((c) => c.split(';')[0]).filter(Boolean).join('; ');
-  if (!cookies) return null;
-
+  const cookies = extractCookies(res.headers);
   const html = await res.text();
-  const sLinkId = html.match(/var sLinkId = "([^"]+)"/)?.[1] || spec.linkId;
-  const sImeiNo = html.match(/var sImeiNo = "([^"]+)"/)?.[1] || '';
-  const sVehicleName = html.match(/var sVehicleName = "([^"]+)"/)?.[1] || spec.plateHint;
-  const userId = html.match(/var userId = "([^"]+)"/)?.[1] || '';
-  const projectId = html.match(/var projectId = "([^"]+)"/)?.[1] || '';
+  const sLinkId = html.match(/var\s+sLinkId\s*=\s*["']([^"']+)["']/)?.[1] || spec.linkId;
+  const sImeiNo = html.match(/var\s+sImeiNo\s*=\s*["']([^"']+)["']/)?.[1] || '';
+  const sVehicleName = html.match(/var\s+sVehicleName\s*=\s*["']([^"']+)["']/)?.[1] || spec.plateHint;
+  const userId = html.match(/var\s+userId\s*=\s*["']([^"']+)["']/)?.[1] || '';
+  const projectId = html.match(/var\s+projectId\s*=\s*["']([^"']+)["']/)?.[1] || '';
+
   if (!sImeiNo || !userId || !projectId) return null;
 
   const session: CachedSession = {
@@ -164,16 +182,23 @@ async function queryStatus(
     project_id: session.projectId,
   });
 
+  const reqHeaders: Record<string, string> = {
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'User-Agent': USER_AGENT,
+    Accept: 'text/plain, */*; q=0.01',
+    'X-Requested-With': 'XMLHttpRequest',
+    Origin: 'https://app.bongoiot.com',
+    Referer: spec.url,
+  };
+  if (session.cookies) {
+    reqHeaders['Cookie'] = session.cookies;
+  }
+
   const res = await fetchWithTimeout(
     'https://app.bongoiot.com/GenerateJSON?method=getVehicleStatus',
     {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': USER_AGENT,
-        Cookie: session.cookies,
-        Referer: spec.url,
-      },
+      headers: reqHeaders,
       body: params.toString(),
     }
   );
@@ -200,7 +225,7 @@ async function fetchOneVehicleWithDiag(
           fleetId: spec.fleetId,
           linkId: spec.linkId,
           state: 'CORS/Frame Blocked',
-          reason: 'Could not initialize BongoIoT session (cookies or quickview HTML blocked).',
+          reason: 'Could not initialize BongoIoT session (quickview HTML blocked or expired link).',
           latencyMs: Date.now() - started,
           checkedAt,
         },
@@ -223,7 +248,7 @@ async function fetchOneVehicleWithDiag(
       };
     }
 
-    // Session may have expired on BongoIoT — refresh once transparently
+    // Refresh session once if expired
     sessionCache.delete(spec.fleetId);
     const refreshed = await bootstrapSession(spec);
     if (!refreshed) {
@@ -233,7 +258,7 @@ async function fetchOneVehicleWithDiag(
           fleetId: spec.fleetId,
           linkId: spec.linkId,
           state: 'CORS/Frame Blocked',
-          reason: 'Session expired and re-bootstrap returned no cookies/token.',
+          reason: 'Session expired and re-bootstrap failed.',
           latencyMs: Date.now() - started,
           checkedAt,
         },
@@ -406,4 +431,3 @@ export async function fetchSingleBongoIotLink(
   const { vehicle } = await fetchSingleBongoIotLinkWithDiag(fleetId, rawUrl);
   return vehicle;
 }
-
